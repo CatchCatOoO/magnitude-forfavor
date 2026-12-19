@@ -1,0 +1,11 @@
+/inference/target/
+**/target/
+.env
+.env.*
+*.log
+*.safetensors
+*.gguf
+*.ninfer
+__pycache__/
+*.pyc
+/local-runtime/

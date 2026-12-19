@@ -1,0 +1,5 @@
+# Preserve upstream bytes and Linux scripts on all checkouts.
+/inference/** -text
+*.sh text eol=lf
+*.py text eol=lf
+*.env text eol=lf
