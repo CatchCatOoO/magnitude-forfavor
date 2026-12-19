@@ -1,6 +1,6 @@
-# magnitude-forfavor · R40
+# magnitude-forfavor · R45
 
-**优先保证长文完整交付。** 四轮热测共 20 份回答均正常结束。最高一轮五路合计 223.26 tok/s，四轮加权 211.32 tok/s。最慢单路在某轮低于 40 tok/s。
+**优先提高生成吞吐。** 四轮热测加权 220.91 tok/s。最快的热轮 3 达到 242.09 tok/s，其中第 2、3、5 路触发输出上限，末句未完。五路都交付完整的最快一轮为热轮 2，合计 231.14 tok/s。
 
 [两个版本的选择](https://github.com/CatchCatOoO/magnitude-forfavor/tree/main) · [源码差异](https://github.com/CatchCatOoO/magnitude-forfavor/compare/R40...R45) · [实测参数](reproduce/profile.json) · [逐秒明细](results/seconds.csv) · [逐路明细](results/lanes.csv)
 
@@ -9,7 +9,7 @@
 适用于已安装本分支的 Linux 机器。以下路径相对部署用户的家目录。先查看 GPU 状态，两版共用同一对卡，**一次只启动一个版本**。请使用原部署用户，保留现有 GPU 租约、SSD 只读镜像、内存限制和隔离脚本。
 
 ```bash
-cd "$HOME/magnitude-qwen38-0.3.36/batch-r40" || exit 1
+cd "$HOME/magnitude-qwen38-0.3.36/batch-r45" || exit 1
 nvidia-smi --query-gpu=index,name,memory.used,utilization.gpu --format=csv
 cat gpu-plan.json
 ./start.sh
@@ -23,7 +23,7 @@ cat gpu-plan.json
 cat selected.json
 cat run/model-id
 ./tools/wait-mtp --check
-curl --fail --silent --show-error http://127.0.0.1:18240/inference/v1/models
+curl --fail --silent --show-error http://127.0.0.1:18245/inference/v1/models
 tail -n 15 logs/warmup.log
 grep -E 'model ready|active_devices=2|mesh-stage-dual|lanes=5' home/logs/inference.log | tail -n 12
 ```
@@ -33,14 +33,14 @@ grep -E 'model ready|active_devices=2|mesh-stage-dual|lanes=5' home/logs/inferen
 **停止当前分支**
 
 ```bash
-cd "$HOME/magnitude-qwen38-0.3.36/batch-r40" || exit 1
+cd "$HOME/magnitude-qwen38-0.3.36/batch-r45" || exit 1
 ./stop.sh
-ss -H -ltn 'sport = :18240'
+ss -H -ltn 'sport = :18245'
 ```
 
 ## 二、复现实测配置
 
-| 项目 | R40 的取值 |
+| 项目 | R45 的取值 |
 | --- | --- |
 | 实验基础 | Magnitude CLI 0.3.36，Linux x86_64，Rust 1.91.1，release |
 | 目标权重 | Qwen3.8 Flash Next GSQ RCO IQ3_S，两份 GGUF 分片 |
@@ -50,19 +50,19 @@ ss -H -ltn 'sport = :18240'
 | 并发与上下文 | 5 个同时请求，每路 131,072 token 容量 |
 | 生成参数 | 温度 0，每请求思考预算 512，最大输出 4,096 token，SSE 流式 |
 | 调度 | 双卡分层、跨请求合批、16 行验证、GPU 采样、MTP 动态深度、专家驻留、前缀缓存 |
-| 驻留索引 | 使用 R40 原始管理路径，无索引开关 |
+| 驻留索引 | 进程启动前设置 MAGNITUDE_MESH_INDEXED_RESIDENCY=1，仅首次读取，默认关闭 |
 
 [profile.json](reproduce/profile.json) 中的 `env` 逐项取自该版本实测启动脚本。环境变量在进程启动前设置。`MAGNITUDE_MESH_LOCAL_ASSESS` 取实际本机模型 ID。GPU UUID 和目录由启动程序动态填写。记录的变量包含兼容开关，不能据此认定每个条件分支每轮都执行。
 
 ### 请求参数和 DSH
 
-本机 OpenAI 兼容 base URL 为 `http://127.0.0.1:18240/inference/v1`。填入 `models` 返回的实际模型 ID。现有实验部署可在部署目录执行下例。省略不相关的历史文本与工具，只测试普通文档流式请求。
+本机 OpenAI 兼容 base URL 为 `http://127.0.0.1:18245/inference/v1`。填入 `models` 返回的实际模型 ID。现有实验部署可在部署目录执行下例。省略不相关的历史文本与工具，只测试普通文档流式请求。
 
 ```bash
 export MODEL_ID="$(cat run/model-id)"
 python3 - <<'PY' | curl --fail --silent --show-error --no-buffer \
   -H 'Content-Type: application/json' --data-binary @- \
-  http://127.0.0.1:18240/inference/v1/chat/completions
+  http://127.0.0.1:18245/inference/v1/chat/completions
 import json, os
 print(json.dumps(dict(model=os.environ["MODEL_ID"], temperature=0,
     messages=[{"role":"user","content":"Summarize three practical ways to organize library records."}],
@@ -75,7 +75,7 @@ PY
 
 ```bash
 # 在客户端替换 SSH 别名，保持终端开启
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18240:127.0.0.1:18240 your-ssh-alias
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18245:127.0.0.1:18245 your-ssh-alias
 ```
 
 ## 三、在新环境从源码编译和启动
@@ -85,8 +85,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18240:127.0.0.1:18240 your-ssh-a
 ### 编译
 
 ```bash
-git clone --single-branch --branch R40 https://github.com/CatchCatOoO/magnitude-forfavor.git magnitude-R40
-cd magnitude-R40
+git clone --single-branch --branch R45 https://github.com/CatchCatOoO/magnitude-forfavor.git magnitude-R45
+cd magnitude-R45
 sha256sum -c --quiet reproduce/sources.sha256
 cd inference
 cargo build --release --locked -p magnitude-service-server --bin magnitude-inference
@@ -106,7 +106,7 @@ export ICN_BASE="/path/to/original/icn"
 export WEIGHTS="/path/to/Qwen3.8-Flash-Next-IQ3_S"
 export DRAFT="/path/to/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
 export MODEL_ID="local:qwen3.8-flash-next-gsq-rco-iq3_s:3bec117000bd"
-export RUNTIME="$HOME/magnitude-R40-private"
+export RUNTIME="$HOME/magnitude-R45-private"
 (
   set -eu
   umask 077
@@ -147,8 +147,8 @@ args=(python3 reproduce/serve.py --state "$RUNTIME/state" --icn "$RUNTIME/icn"
 python3 reproduce/check.py
 # 将 CLI 改为与第一终端相同的路径
 CLI="/path/to/cli/0.3.36/magnitude"
-RUNTIME="$HOME/magnitude-R40-private"
-MAGNITUDE_DEV_DATA_DIR="$RUNTIME/state" MAGNITUDE_DEV_PORT=18240 \
+RUNTIME="$HOME/magnitude-R45-private"
+MAGNITUDE_DEV_DATA_DIR="$RUNTIME/state" MAGNITUDE_DEV_PORT=18245 \
   MAGNITUDE_ICN_PATH="$RUNTIME/icn/installation.json" \
   "$CLI" models list --all --json
 export MODEL_ID="local:qwen3.8-flash-next-gsq-rco-iq3_s:3bec117000bd"
@@ -161,23 +161,23 @@ python3 reproduce/check.py --model-id "$MODEL_ID" --warmup
 
 | 批次 | 路 1 | 路 2 | 路 3 | 路 4 | 路 5 | 合计 tok/s | 最晚首字 s | 整批 s | 完整 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 首批 | 26.83 | 26.97 | 25.85 | 26.81 | 27.59 | **134.05** | 31.41 | 142.83 | 5/5 |
-| 热轮 1 | 38.81 | 40.25 | 36.96 | 37.15 | 39.99 | **193.17** | 20.63 | 102.93 | 5/5 |
-| 热轮 2 | 43.25 | 43.47 | 41.68 | 43.22 | 44.48 | **216.10** | 19.83 | 90.41 | 5/5 |
-| 热轮 3 | 43.29 | 44.89 | 41.23 | 41.42 | 44.59 | **215.42** | 20.01 | 94.06 | 5/5 |
-| 热轮 4 | 44.69 | 44.92 | 43.05 | 44.64 | 45.96 | **223.26** | 20.42 | 88.16 | 5/5 |
-| 热轮加权 | 42.38 | 43.28 | 40.59 | 41.44 | 43.62 | **211.32** | 20.63 | 375.56 合计 | 20/20 |
+| 首批 | 25.77 | 25.91 | 24.85 | 25.74 | 26.50 | **128.77** | 30.44 | 143.85 | 5/5 |
+| 热轮 1 | 38.74 | 42.73 | 39.81 | 41.25 | 42.12 | **204.65** | 19.53 | 101.17 | 5/5 |
+| 热轮 2 | 46.26 | 46.49 | 44.58 | 46.22 | 47.57 | **231.14** | 20.73 | 85.68 | 5/5 |
+| 热轮 3 | 46.99 | 48.50 | 47.88 | 49.95 | 48.77 | **242.09** | 19.28 | 94.66 | 2/5 |
+| 热轮 4 | 42.61 | 44.15 | 40.59 | 40.75 | 43.88 | **211.98** | 19.02 | 94.89 | 5/5 |
+| 热轮加权 | 43.33 | 45.24 | 42.87 | 44.15 | 45.31 | **220.91** | 20.73 | 376.40 合计 | 17/20 |
 
-四个热轮的整批吞吐为 **152.82 tok/s**。最长正文事件间隔为 0.522 秒。每路 5 秒窗口的最差均速为 31.00 tok/s。
+四个热轮的整批吞吐为 **157.27 tok/s**。最长正文事件间隔为 0.313 秒。每路 5 秒窗口的最差均速为 32.20 tok/s。
 
 | 核对项 | 实测值 |
 | --- | ---: |
-| 合计至少 200 tok/s 的完整秒 | 159/226 |
-| 五路分别至少 40 tok/s 的完整秒 | 55/226 |
-| 五路各自均速达到 40 的 20 秒窗口 | 90/150 |
-| 启动到就绪 | 309 s |
-| 就绪后首题首字 / 热机同题首字 | 144.18 / 3.14 s |
-| 主机内存峰值（含缓存） | 61.115 GB |
+| 合计至少 200 tok/s 的完整秒 | 177/211 |
+| 五路分别至少 40 tok/s 的完整秒 | 84/211 |
+| 五路各自均速达到 40 的 20 秒窗口 | 102/135 |
+| 启动到就绪 | 299 s |
+| 就绪后首题首字 / 热机同题首字 | 152.21 / 2.92 s |
+| 主机内存峰值（含缓存） | 60.939 GB |
 | OOM 终止 | 0 |
 | 五路短题 / 四路多轮账本答对 | 5/5 · 32/32 |
 
@@ -185,8 +185,8 @@ python3 reproduce/check.py --model-id "$MODEL_ID" --warmup
 
 | 账本行数 | 首次 | 追问 | 修改数字 | 修改后重发 |
 | --- | ---: | ---: | ---: | ---: |
-| 128 | 50.38 | 14.29 | 47.25 | 13.17 |
-| 32 | 17.72 | 9.91 | 17.54 | 8.19 |
+| 128 | 45.98 | 14.59 | 43.75 | 13.12 |
+| 32 | 17.80 | 11.44 | 18.98 | 8.69 |
 
 ### 计量口径与限制
 
@@ -198,4 +198,4 @@ python3 reproduce/check.py --model-id "$MODEL_ID" --warmup
 
 ## 来源与改动
 
-遵循 [Apache License 2.0](LICENSE)，保留上游源码中的第三方声明。此分支是针对双卡推理修改的独立版本。相对上游的改动文件及其 SHA256 见 [清单](reproduce/sources.sha256)。实验构建的二进制 SHA256 为 `7ab26b624195948d4c415067934a379ba1dc6202d0bed45e1a653f0cf9c642c4`，不同构建路径或工具链可能生成不同摘要。
+遵循 [Apache License 2.0](LICENSE)，保留上游源码中的第三方声明。此分支是针对双卡推理修改的独立版本。相对上游的改动文件及其 SHA256 见 [清单](reproduce/sources.sha256)。实验构建的二进制 SHA256 为 `7410053be2ecc4d38319388086dfddfee84f3b02831bb0c65614abdb7a957e98`，不同构建路径或工具链可能生成不同摘要。
