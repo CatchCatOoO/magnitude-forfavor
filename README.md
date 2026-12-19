@@ -71,7 +71,7 @@ print(json.dumps(dict(model=os.environ["MODEL_ID"], temperature=0,
 PY
 ```
 
-五路指同时发出五个独立请求。思考预算和输出上限是请求字段，启动引擎不会替客户端写入。首次预热单独使用 `reasoning_effort=none` 与 128 token，性能测试恢复上述参数。实测 Windows DSH 通过受限文档网关转发，网关会写入这组字段。此仓库没有随服务开启局域网监听。另一台电脑可用经授权的 SSH 本地转发，使用自己的独立 DSH 配置，并确认客户端保留这些请求字段。
+五路指同时发出五个独立请求。思考预算和输出上限是请求字段，启动引擎不会替客户端写入。原机历史测试的首次预热单独使用 `reasoning_effort=none` 与 128 token，性能测试恢复上述参数。实测 Windows DSH 通过受限文档网关转发，网关会写入这组字段。此仓库没有随服务开启局域网监听。另一台电脑可用经授权的 SSH 本地转发，使用自己的独立 DSH 配置，并确认客户端保留这些请求字段。
 
 ```bash
 # 在客户端替换 SSH 别名，保持终端开启
@@ -141,6 +141,10 @@ args=(python3 reproduce/serve.py --state "$RUNTIME/state" --icn "$RUNTIME/icn"
 "${scope[@]}" "${args[@]}"
 ```
 
+预检与实际启动都核对二进制的 `native_build` 和安装清单。共享 MTP 草稿须使用上述文件名，大小为 2,786,568,256 字节，文件头为 `GGUF`。这些检查无法替代完整文件的哈希校验。`--state` 可以是新路径或当前用户的私有空目录，预检不写入部署配置。已有配置必须匹配本分支和本次参数。
+
+本配置的 cgroup v1 或 v2 内存硬限制须在 60,939,030,528 至 63,959,998,464 字节之间，父组限额也要容纳下界。下界取自这套配置的历史实测峰值，包含文件缓存。其他任务若共享父组，仍需另查实际可用内存。
+
 在仓库根目录的第二个终端核对模型 ID 和上下文。模型扫描和 MTP 绑定需要时间。确认 CLI 模型清单中的 drafter 为 `Bound / Present` 且 speculative method 为 `Mtp` 后再预热。若 ID 不符，先停止并改用正确 ID 和新状态目录。
 
 ```bash
@@ -154,6 +158,10 @@ MAGNITUDE_DEV_DATA_DIR="$RUNTIME/state" MAGNITUDE_DEV_PORT=18245 \
 export MODEL_ID="local:qwen3.8-flash-next-gsq-rco-iq3_s:3bec117000bd"
 python3 reproduce/check.py --model-id "$MODEL_ID" --warmup
 ```
+
+仓库的 `--warmup` 关闭思考，最多生成 1,024 token，给 18 行步骤留足空间。首行应答为 `43 books`，后续须有 1 至 18 连续编号的非空步骤。流必须正常返回 `finish_reason=stop` 和 `[DONE]`。该检查仅核对算术、格式与流的完整性。日常五路请求仍按前述 512 token 思考预算运行。
+
+在仓库根目录运行 `python3 -B -m unittest discover -s reproduce -p 'test*.py' -v` 即可离线复查预检与预热。回归测试模拟设备、内存控制器和流式回复，无需权重或显卡。实际性能由 DSH 单独验收。
 
 ## 四、本机 Windows DSH 实测
 

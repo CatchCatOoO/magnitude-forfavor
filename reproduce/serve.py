@@ -14,7 +14,11 @@ import sys
 
 BASE = Path(__file__).resolve().parent
 PROFILE = json.loads((BASE/'profile.json').read_text(encoding='utf-8'))
-CAP = 63959998464
+# Reproduce R45's measured peak and hard limit, including file cache.
+# The observed peak is a preflight floor for this profile, not a model minimum.
+PEAK = 60_939_030_528
+CAP = 63_959_998_464
+DRAFT_BYTES = 2_786_568_256
 
 def check(ok, reason):
     if not ok:
@@ -37,27 +41,86 @@ def gpu_ids(raw):
     check(not busy.intersection(cards.values()), 'Selected GPU has a compute client')
     return [cards[i] for i in pair]
 
+def check_limit(cgroup, root, name):
+    """Require a bounded leaf. A smaller parent limit also constrains the job."""
+    limit = (cgroup/name).read_text().strip()
+    check(limit.isdecimal() and PEAK <= int(limit) <= CAP,
+          f'Expected hard RAM limit between {PEAK} and {CAP} bytes: {name}')
+    while cgroup != root:
+        cgroup = cgroup.parent
+        parent = cgroup/name
+        if parent.is_file():
+            value = parent.read_text().strip()
+            check(value == 'max' or (value.isdecimal() and int(value) >= PEAK),
+                  f'Parent hard RAM limit below R45 peak of {PEAK} bytes: {name}')
+
 def check_cgroup():
     for line in Path('/proc/self/cgroup').read_text().splitlines():
         _, controllers, here = line.split(':',2)
         if '..' in Path(here).parts:
             continue
         if not controllers:
-            c = Path('/sys/fs/cgroup')/here.lstrip('/')
+            root = Path('/sys/fs/cgroup')
+            c = root/here.lstrip('/')
             limit = c/'memory.max'
             swap = c/'memory.swap.max'
             if limit.is_file() and swap.is_file():
-                v=limit.read_text().strip()
-                if v.isdigit() and 0<int(v)<=CAP and swap.read_text().strip()=='0':
+                check_limit(c, root, limit.name)
+                if swap.read_text().strip()=='0':
                     return
         elif 'memory' in controllers.split(','):
-            c = Path('/sys/fs/cgroup/memory')/here.lstrip('/')
+            root = Path('/sys/fs/cgroup/memory')
+            c = root/here.lstrip('/')
             limit, swap, both = (c/f'memory.{k}' for k in
                                   ('limit_in_bytes','swappiness','memsw.limit_in_bytes'))
-            if limit.is_file() and swap.is_file() and 0<int(limit.read_text())<=CAP and int(swap.read_text())==0:
-                if not both.exists() or int(both.read_text())<=CAP:
+            if limit.is_file() and swap.is_file():
+                check_limit(c, root, limit.name)
+                if both.exists():
+                    check_limit(c, root, both.name)
+                if swap.read_text().strip()=='0':
                     return
     raise SystemExit('Missing effective hard RAM or swap limit. Use a delegated memory cgroup. See README.')
+
+def check_draft(draft):
+    check(draft.name == PROFILE['draft'] and draft.is_file(),
+          'Expected the shared Q8_0 MTP file')
+    check(draft.stat().st_size == DRAFT_BYTES,
+          f'Expected the R45 MTP file to be {DRAFT_BYTES} bytes')
+    try:
+        with draft.open('rb') as stream:
+            check(stream.read(4) == b'GGUF', 'Invalid MTP GGUF header')
+    except OSError as exc:
+        raise SystemExit(f'Cannot read MTP file: {exc}') from None
+
+def check_build(icn, binary, env):
+    try:
+        manifest = json.loads((icn/'installation.json').read_text(encoding='utf-8'))
+        version = json.loads(subprocess.check_output(
+            [str(binary),'version','--json'], env=env, timeout=30))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f'Cannot verify ICN installation and binary version: {exc}') from None
+    check(isinstance(manifest, dict) and manifest.get('schemaVersion') == 1
+          and isinstance(manifest.get('nativeBuild'), str) and manifest['nativeBuild'].strip()
+          and isinstance(version, dict) and manifest['nativeBuild'] == version.get('native_build'),
+          'Native build does not match installation.json')
+
+def needs_initialization(state, cfg):
+    """Never adopt another branch, a partial installation or an unrelated directory."""
+    if not state.exists():
+        return True
+    check(state.is_dir() and state.stat().st_uid == os.geteuid()
+          and state.stat().st_mode & 0o077 == 0, 'Choose a private state directory')
+    if not any(state.iterdir()):
+        return True
+    marker, dest = state/'.branch', state/'config.json'
+    reason = 'State changed or incomplete. Choose a fresh directory'
+    check(all(not p.is_symlink() and p.is_file() for p in (marker, dest)), reason)
+    try:
+        check(marker.read_text(encoding='utf-8').strip() == PROFILE['branch']
+              and json.loads(dest.read_text(encoding='utf-8')) == cfg, reason)
+    except (OSError, ValueError):
+        raise SystemExit(reason) from None
+    return False
 
 def main():
     a=argparse.ArgumentParser(description=__doc__)
@@ -65,19 +128,21 @@ def main():
         a.add_argument('--'+field,type=Path,required=True)
     a.add_argument('--model-id',required=True)
     a.add_argument('--gpus',default='2,3')
-    a.add_argument('--check',action='store_true',help='only validate paths, GPUs and memory cgroup')
+    a.add_argument('--check',action='store_true',help='validate weights, native build, state, GPUs and memory without starting inference')
     args=a.parse_args()
     os.umask(0o077)
     state, icn, cli, weights, draft = (v.expanduser().resolve() for v in
         (args.state,args.icn,args.cli,args.weights,args.draft))
     check(sys.platform=='linux' and os.geteuid()!=0, 'Run as an ordinary Linux user')
+    check(not args.state.expanduser().is_symlink(), 'Choose a private state directory')
     model=args.model_id
     check(model.startswith('local:') and not any(x.isspace() for x in model),'Use the actual local model ID')
     check(cli.is_file() and os.access(cli,os.X_OK),'Missing Magnitude 0.3.36 CLI')
     check(all((icn/d).is_dir() for d in ('runtime','catalog','bin')), 'Use a complete private ICN installation')
     binary=icn/'bin/magnitude-inference'
-    check(os.access(binary,os.X_OK) and (icn/'installation.json').is_file(),'Missing inference binary or manifest')
-    check(draft.is_file() and draft.name==PROFILE['draft'],'Expected the shared Q8_0 MTP file')
+    check(binary.is_file() and os.access(binary,os.X_OK) and (icn/'installation.json').is_file(),
+          'Missing inference binary or manifest')
+    check_draft(draft)
     for name,size in PROFILE['shards'].items():
         f=weights/name
         check(f.is_file() and f.stat().st_size==size, 'Missing shard or wrong size: '+name)
@@ -90,14 +155,7 @@ def main():
              network={'enabled':False,'requireApiKey':True,'remoteApp':False,'allowedHosts':[]},
              models=dict(locations={},paths=[str(weights)],hidden=[],added={},
                          drafters={model:str(draft)},contexts={model:131072}))
-    if state.exists():
-        check(not args.state.expanduser().is_symlink() and state.stat().st_uid==os.geteuid()
-              and state.stat().st_mode&0o077==0,'Choose a private state directory')
-        check((state/'.branch').read_text().strip()==PROFILE['branch']
-              and json.loads(dest.read_text())==cfg,'State changed. Choose a fresh directory')
-    if args.check:
-        print('Preflight passed. No inference started.')
-        return
+    initialize = needs_initialization(state, cfg)
     check({k for k in PROFILE['env'] if not re.fullmatch('MAGNITUDE_[A-Z0-9_]+',k)}==set(),
           'Invalid environment key')
     env={k:v for k,v in os.environ.items() if not k.startswith('MAGNITUDE_')}
@@ -107,12 +165,15 @@ def main():
                CUDA_CACHE_PATH=str(state/'cuda'),CUDA_CACHE_MAXSIZE='4294967296',
                XDG_CACHE_HOME=str(state/'cache-root'),XDG_STATE_HOME=str(state/'xdg-state'),
                DO_NOT_TRACK='1',NO_COLOR='1')
-    manifest=json.loads((icn/'installation.json').read_text())
-    ver=json.loads(subprocess.check_output([str(binary),'version','--json'],env=env))
-    check(manifest['schemaVersion']==1 and manifest['nativeBuild']==ver['native_build'],
-          'Native build does not match installation.json')
-    if not state.exists():
-        state.mkdir(parents=True,mode=0o700)
+    check_build(icn, binary, env)
+    if args.check:
+        print('Preflight passed. No inference started.')
+        return
+    if initialize:
+        if not state.exists():
+            state.mkdir(parents=True,mode=0o700)
+        check(not state.is_symlink() and needs_initialization(state, cfg),
+              'State directory changed during preflight')
         with (state/'.branch').open('x') as f: f.write(PROFILE['branch']+'\n')
         with dest.open('x') as f:json.dump(cfg,f,indent=2)
     check(devices==gpu_ids(args.gpus),'GPU assignment changed')
